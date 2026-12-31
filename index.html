@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Mapa RD</title>
+<link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;font-family:system-ui,Arial,sans-serif;background:#111;color:#fff}
+#map{position:absolute;inset:0}
+#top{position:absolute;top:0;left:0;right:0;z-index:5;background:#0b5fff;padding:10px 14px;display:none;align-items:center;gap:14px;box-shadow:0 3px 10px #0008}
+#arrow{font-size:46px;line-height:1;width:60px;text-align:center}
+#dist{font-size:30px;font-weight:800}
+#street{font-size:18px;opacity:.95}
+#search{position:absolute;top:10px;left:10px;right:10px;z-index:6;display:flex;gap:8px}
+#q{flex:1;padding:14px;font-size:18px;border-radius:12px;border:none;background:#fff;color:#000}
+#go{padding:0 18px;font-size:18px;border:none;border-radius:12px;background:#0b5fff;color:#fff;font-weight:700}
+#results{position:absolute;top:66px;left:10px;right:10px;z-index:6;background:#fff;color:#000;border-radius:12px;display:none;max-height:40vh;overflow:auto}
+#results div{padding:14px;border-bottom:1px solid #ddd;font-size:17px}
+#bottom{position:absolute;bottom:0;left:0;right:0;z-index:5;background:#111e;padding:10px 14px;display:none;justify-content:space-between;align-items:center;font-size:20px;font-weight:700}
+#bottom button{background:#e53935;color:#fff;border:none;border-radius:10px;padding:12px 18px;font-size:18px;font-weight:700}
+.fab{position:absolute;right:12px;z-index:5;width:56px;height:56px;border-radius:50%;border:none;background:#fff;color:#000;font-size:26px;box-shadow:0 2px 8px #0008}
+#fabLoc{bottom:110px}
+#fabDown{bottom:180px}
+#fabVoice{bottom:250px}
+#msg{position:absolute;top:70px;left:50%;transform:translateX(-50%);z-index:7;background:#000d;padding:10px 16px;border-radius:10px;display:none;font-size:16px}
+.car{width:56px;height:56px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<div id="search"><input id="q" placeholder="¿A dónde vas?"><button id="go">Buscar</button></div>
+<div id="results"></div>
+<div id="top"><div id="arrow">⬆</div><div><div id="dist"></div><div id="street"></div></div></div>
+<div id="bottom"><span id="eta"></span><button id="stop">Salir</button></div>
+<button class="fab" id="fabLoc">◎</button>
+<button class="fab" id="fabDown">⬇</button>
+<button class="fab" id="fabVoice">🔊</button>
+<div id="msg"></div><script>
+const RD_CENTER=[-70.16,18.9];
+const map=new maplibregl.Map({
+ container:'map',
+ style:{version:8,
+  glyphs:'https://demotiles.maplibre.org/font/{fontstack}/{range}.pbf',
+  sources:{osm:{type:'raster',tiles:['https://tile.openstreetmap.org/{z}/{x}/{y}.png'],tileSize:256,maxzoom:19,attribution:'© OpenStreetMap'}},
+  layers:[{id:'osm',type:'raster',source:'osm'}]},
+ center:RD_CENTER,zoom:7.5,pitch:0
+});
+map.addControl(new maplibregl.NavigationControl({showCompass:false}),'bottom-left');
+
+let me=null,heading=0,route=null,steps=[],stepIdx=0,dest=null,navOn=false,voiceOn=true,spoke={};
+const $=id=>document.getElementById(id);
+function toast(t){const m=$('msg');m.textContent=t;m.style.display='block';setTimeout(()=>m.style.display='none',3500)}
+function speak(t){if(!voiceOn||!window.speechSynthesis)return;speechSynthesis.cancel();const u=new SpeechSynthesisUtterance(t);u.lang='es-DO';u.rate=1.05;const v=speechSynthesis.getVoices().find(x=>x.lang.startsWith('es'));if(v)u.voice=v;speechSynthesis.speak(u)}
+
+// Flecha tipo Waze
+const el=document.createElement('div');
+el.innerHTML='<svg class="car" viewBox="0 0 60 60"><circle cx="30" cy="30" r="26" fill="#0b5fff" opacity=".18"/><path d="M30 6 L48 50 L30 41 L12 50 Z" fill="#0b5fff" stroke="#fff" stroke-width="3" stroke-linejoin="round"/></svg>';
+const marker=new maplibregl.Marker({element:el,rotationAlignment:'map',pitchAlignment:'map'});
+
+let follow=true;
+map.on('dragstart',()=>follow=false);
+$('fabLoc').onclick=()=>{follow=true;if(me)map.easeTo({center:me,zoom:17,bearing:heading,pitch:55})};
+$('fabVoice').onclick=()=>{voiceOn=!voiceOn;$('fabVoice').textContent=voiceOn?'🔊':'🔇'};
+
+navigator.geolocation.watchPosition(p=>{
+ me=[p.coords.longitude,p.coords.latitude];
+ if(p.coords.heading!=null&&!isNaN(p.coords.heading)&&p.coords.speed>1)heading=p.coords.heading;
+ marker.setLngLat(me).setRotation(heading).addTo(map);
+ if(follow&&navOn)map.easeTo({center:me,bearing:heading,zoom:17,pitch:55,duration:800});
+ if(navOn)tick(p.coords.speed||0);
+},e=>toast('Activa el GPS'),{enableHighAccuracy:true,maximumAge:0,timeout:15000});
+
+// Buscar
+$('go').onclick=async()=>{
+ const q=$('q').value.trim();if(!q)return;
+ try{
+  const r=await fetch('https://nominatim.openstreetmap.org/search?format=json&countrycodes=do&limit=6&q='+encodeURIComponent(q));
+  const d=await r.json();const box=$('results');box.innerHTML='';box.style.display='block';
+  if(!d.length){box.innerHTML='<div>No encontré nada</div>';return}
+  d.forEach(x=>{const div=document.createElement('div');div.textContent=x.display_name;div.onclick=()=>{box.style.display='none';startRoute([+x.lon,+x.lat])};box.appendChild(div)});
+ }catch(e){toast('Sin internet: toca el mapa para elegir destino')}
+};
+map.on('click',e=>{if(!navOn&&me&&confirm('¿Ir a este punto?'))startRoute([e.lngLat.lng,e.lngLat.lat])});
+
+// Ruta con OSRM
+async function startRoute(to){
+ if(!me){toast('Esperando tu ubicación');return}
+ dest=to;
+ try{
+  const u='https://router.project-osrm.org/route/v1/driving/'+me.join(',')+';'+to.join(',')+'?overview=full&geometries=geojson&steps=true&annotations=false';
+  const r=await fetch(u);const j=await r.json();
+  if(!j.routes||!j.routes.length){toast('No hay ruta');return}
+  route=j.routes[0];steps=route.legs[0].steps;stepIdx=0;spoke={};navOn=true;drawRoute();
+  $('top').style.display='flex';$('bottom').style.display='flex';$('search').style.display='none';
+  follow=true;speak('Ruta lista. Son '+Math.round(route.distance/1000)+' kilómetros. Vamos.');
+  updateTop();
+ }catch(e){toast('Necesito internet para calcular la ruta')}
+}
+function drawRoute(){
+ const g={type:'Feature',geometry:route.geometry};
+ if(map.getSource('route')){map.getSource('route').setData(g);return}
+ map.addSource('route',{type:'geojson',data:g});
+ map.addLayer({id:'route-case',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#fff','line-width':16}});
+ map.addLayer({id:'route',type:'line',source:'route',layout:{'line-cap':'round','line-join':'round'},paint:{'line-color':'#0b5fff','line-width':11}});
+}
+</script><script>
+const ICON={'turn left':'⬅','turn right':'➡','sharp left':'↰','sharp right':'↱','slight left':'↖','slight right':'↗','straight':'⬆','uturn':'↩','roundabout':'⟳','rotary':'⟳','arrive':'🏁','depart':'⬆','merge':'⬆','fork':'⬆','on ramp':'⬆','off ramp':'⬆','end of road':'⬆','new name':'⬆','continue':'⬆'};
+const TXT={'turn left':'dobla a la izquierda','turn right':'dobla a la derecha','sharp left':'dobla fuerte a la izquierda','sharp right':'dobla fuerte a la derecha','slight left':'gira un poco a la izquierda','slight right':'gira un poco a la derecha','straight':'sigue derecho','uturn':'haz un retorno','roundabout':'entra a la rotonda','rotary':'entra a la rotonda','arrive':'has llegado','depart':'sigue derecho','merge':'incorpórate','fork':'toma la bifurcación','on ramp':'toma la entrada','off ramp':'toma la salida','end of road':'al final de la calle, dobla','new name':'sigue derecho','continue':'sigue derecho'};
+function key(s){const m=s.maneuver;return m.modifier&&(m.type==='turn'||m.type==='end of road'||m.type==='fork'||m.type==='on ramp'||m.type==='off ramp')?(m.type==='turn'?'turn '+m.modifier:m.modifier):m.type}
+function icon(s){const m=s.maneuver;return ICON[key(s)]||ICON[m.type]||ICON['turn '+m.modifier]||'⬆'}
+function say(s){const m=s.maneuver;return TXT[key(s)]||TXT['turn '+m.modifier]||TXT[m.type]||'sigue derecho'}
+function fmt(m){return m>=1000?(m/1000).toFixed(1)+' km':Math.round(m/10)*10+' m'}
+function dist(a,b){const R=6371000,t=Math.PI/180,dl=(b[1]-a[1])*t,dn=(b[0]-a[0])*t;const x=Math.sin(dl/2)**2+Math.cos(a[1]*t)*Math.cos(b[1]*t)*Math.sin(dn/2)**2;return 2*R*Math.asin(Math.sqrt(x))}
+function distToRoute(p){let best=1e9;const c=route.geometry.coordinates;for(let i=0;i<c.length;i+=2){const d=dist(p,c[i]);if(d<best)best=d}return best}
+
+function updateTop(){
+ const nx=steps[stepIdx+1]||steps[stepIdx];if(!nx)return;
+ $('arrow').textContent=icon(nx);
+ $('street').textContent=nx.name||'';
+}
+function tick(speed){
+ if(!route||!me)return;
+ const nx=steps[stepIdx+1];if(!nx)return;
+ const d=dist(me,nx.maneuver.location);
+ $('dist').textContent=fmt(d);
+ // distancias de aviso según velocidad (m/s): más rápido, avisa más lejos
+ const v=Math.max(speed,5);
+ const far=Math.max(800,v*40),mid=Math.max(300,v*18),near=Math.max(60,v*4);
+ const id=stepIdx;
+ if(d<far&&d>=mid&&!spoke[id+'f']){spoke[id+'f']=1;speak('En '+fmt(far).replace('.',' coma ')+', '+say(nx))}
+ else if(d<mid&&d>=near&&!spoke[id+'m']){spoke[id+'m']=1;speak('Cuidado, en '+fmt(mid)+', '+say(nx))}
+ else if(d<near&&!spoke[id+'n']){spoke[id+'n']=1;speak('Ahora, '+say(nx))}
+ // pasó el giro
+ if(d<25){stepIdx++;updateTop();return}
+ // alerta de elevado / puente / túnel en el siguiente tramo
+ const st=steps[stepIdx];
+ if(st&&st.intersections){for(const it of st.intersections){if(it.bridge||it.tunnel){const dd=dist(me,it.location);const k=id+'e'+(it.bridge?'b':'t');if(dd<400&&dd>100&&!spoke[k]){spoke[k]=1;speak(it.bridge?'Adelante hay un elevado o puente. Presta atención al carril.':'Adelante hay un túnel o paso a desnivel.')}}}}
+ // te pasaste
+ if(distToRoute(me)>60&&!spoke.off){spoke.off=1;speak('Te pasaste. No hay problema, te busco otra ruta.');startRoute(dest);setTimeout(()=>spoke.off=0,8000)}
+ // ETA
+ let rest=0;for(let i=stepIdx+1;i<steps.length;i++)rest+=steps[i].distance;
+ const mins=Math.round(rest/(Math.max(speed,8))/60);
+ $('eta').textContent=fmt(rest)+' · '+(mins<1?'<1':mins)+' min · '+Math.round(speed*3.6)+' km/h';
+}
+$('stop').onclick=()=>{navOn=false;route=null;$('top').style.display='none';$('bottom').style.display='none';$('search').style.display='flex';if(map.getLayer('route')){map.removeLayer('route');map.removeLayer('route-case');map.removeSource('route')}map.easeTo({pitch:0,bearing:0});speechSynthesis.cancel()};
+
+// Descargar mapa del país (guarda los cuadros del mapa en el teléfono)
+$('fabDown').onclick=async()=>{
+ if(!confirm('Voy a guardar el mapa de República Dominicana en tu teléfono. Usa datos y espacio. ¿Seguimos?'))return;
+ const cache=await caches.open('rd-tiles');
+ const b={w:-72.1,e:-68.2,s:17.4,n:20.1};
+ const x=(lon,z)=>Math.floor((lon+180)/360*2**z);
+ const y=(lat,z)=>Math.floor((1-Math.log(Math.tan(lat*Math.PI/180)+1/Math.cos(lat*Math.PI/180))/Math.PI)/2*2**z);
+ const list=[];
+ for(let z=6;z<=14;z++){for(let i=x(b.w,z);i<=x(b.e,z);i++)for(let j=y(b.n,z);j<=y(b.s,z);j++)list.push(`https://tile.openstreetmap.org/${z}/${i}/${j}.png`)}
+ let n=0;
+ for(const u of list){try{if(!(await cache.match(u))){const r=await fetch(u);if(r.ok)await cache.put(u,r)}}catch(e){}n++;if(n%25===0)toast('Descargando '+Math.round(n/list.length*100)+'%')}
+ toast('Mapa guardado');
+};
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
